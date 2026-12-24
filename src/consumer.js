@@ -302,14 +302,11 @@ async function redeemPujaCoupon(tx, data, pujaOrder) {
 
   if (existingUserRedemption) {
     throw new Error(
-      `User ${userId} has already redeemed coupon ${coupon.code}`
+      `User ${userId} has already redeemed coupon ${coupon.code}`,
     );
   }
 
-  if (
-    coupon.redeemLimit != null &&
-    coupon.usedCount >= coupon.redeemLimit
-  ) {
+  if (coupon.redeemLimit != null && coupon.usedCount >= coupon.redeemLimit) {
     throw new Error(`Coupon redemption limit reached: ${coupon.code}`);
   }
 
@@ -463,6 +460,729 @@ async function redeemRechargeCoupon(tx, data, paymentOrder) {
   console.log(
     `RECHARGE COUPON REDEEMED SUCCESSFULLY: coupon=${coupon.code}, couponId=${coupon.id}, user=${data.userId}`,
   );
+}
+
+// =====================================================
+// KUNDALI COUPON REDEMPTION
+// =====================================================
+
+async function redeemKundaliCoupon(tx, kundaliOrder) {
+  const couponId = kundaliOrder.couponId;
+  const userId = kundaliOrder.userId;
+  const kundaliPaymentOrderId = kundaliOrder.id;
+
+  if (!couponId) {
+    console.log(
+      "No coupon applied to KUNDALI order:",
+      kundaliOrder.razorpayOrderId,
+    );
+
+    return;
+  }
+
+  // =====================================================
+  // 1. CHECK EXISTING REDEMPTION
+  // =====================================================
+
+  const existingRedemption = await tx.couponRedemption.findFirst({
+    where: {
+      couponId,
+      userId,
+    },
+  });
+
+  if (existingRedemption) {
+    if (existingRedemption.kundaliPaymentOrderId === kundaliPaymentOrderId) {
+      console.log("KUNDALI coupon already redeemed:", kundaliPaymentOrderId);
+
+      return;
+    }
+
+    throw new Error(
+      "Coupon already redeemed by this user. Payment requires reconciliation.",
+    );
+  }
+
+  // =====================================================
+  // 2. FIND COUPON
+  // =====================================================
+
+  const coupon = await tx.coupon.findUnique({
+    where: {
+      id: couponId,
+    },
+  });
+
+  if (!coupon) {
+    throw new Error(`KUNDALI coupon not found: ${couponId}`);
+  }
+
+  // =====================================================
+  // 3. ATOMIC COUPON USAGE INCREMENT
+  // =====================================================
+
+  const updatedCoupon = await tx.coupon.updateMany({
+    where: {
+      id: couponId,
+
+      ...(coupon.redeemLimit != null && {
+        usedCount: {
+          lt: coupon.redeemLimit,
+        },
+      }),
+    },
+
+    data: {
+      usedCount: {
+        increment: 1,
+      },
+    },
+  });
+
+  if (updatedCoupon.count === 0) {
+    throw new Error(`Coupon redemption limit reached: ${coupon.code}`);
+  }
+
+  // =====================================================
+  // 4. CREATE COUPON REDEMPTION
+  // =====================================================
+
+  await tx.couponRedemption.create({
+    data: {
+      couponId,
+
+      userId,
+
+      kundaliPaymentOrderId,
+
+      discount: Number(kundaliOrder.discount ?? 0),
+    },
+  });
+
+  console.log("KUNDALI COUPON REDEEMED:", {
+    kundaliPaymentOrderId,
+    couponId,
+    couponCode: coupon.code,
+    userId,
+    discount: Number(kundaliOrder.discount ?? 0),
+    cashback: Number(kundaliOrder.cashback ?? 0),
+  });
+}
+
+// =======================================================
+// PROCESS KUNDALI REPORT PAYMENT
+// =======================================================
+
+async function processKundaliPayment(tx, data) {
+  console.log("Processing KUNDALI payment:", data.orderId);
+
+  // =====================================================
+  // 1. VALIDATE RAZORPAY ORDER ID
+  // =====================================================
+
+  const orderId = data.orderId;
+
+  if (!orderId) {
+    throw new Error("Missing KUNDALI Razorpay order ID");
+  }
+
+  // =====================================================
+  // 2. FETCH KUNDALI PAYMENT ORDER
+  // =====================================================
+
+  const kundaliOrder = await tx.kundaliPaymentOrder.findUnique({
+    where: {
+      razorpayOrderId: orderId,
+    },
+
+    include: {
+      coupon: true,
+      booking: true,
+    },
+  });
+
+  if (!kundaliOrder) {
+    throw new Error(`Kundali payment order not found: ${orderId}`);
+  }
+
+  // =====================================================
+  // 3. HANDLE FAILED PAYMENT
+  // =====================================================
+
+  if (data.status === "failed") {
+    await tx.kundaliPaymentOrder.updateMany({
+      where: {
+        id: kundaliOrder.id,
+
+        status: "CREATED",
+      },
+
+      data: {
+        failureReason: "Razorpay payment attempt failed",
+      },
+    });
+
+    console.log("KUNDALI payment failed:", {
+      orderId,
+      paymentId: data.paymentId,
+    });
+
+    // Keep the order available for another attempt.
+
+    return;
+  }
+
+  // =====================================================
+  // 4. PROCESS ONLY CAPTURED PAYMENTS
+  // =====================================================
+
+  if (data.status !== "captured") {
+    console.log("Ignoring KUNDALI payment status:", data.status);
+
+    return;
+  }
+
+  if (!data.paymentId) {
+    throw new Error("Missing KUNDALI Razorpay payment ID");
+  }
+
+  // =====================================================
+  // 5. PREVENT DUPLICATE PROCESSING
+  // =====================================================
+
+  if (kundaliOrder.status === "PAID") {
+    if (kundaliOrder.razorpayPaymentId !== data.paymentId) {
+      throw new Error(
+        `Different payment received for paid KUNDALI order: ${orderId}`,
+      );
+    }
+
+    console.log("KUNDALI payment already processed:", orderId);
+
+    return;
+  }
+
+  // =====================================================
+  // 6. VALIDATE BOOKING
+  // =====================================================
+
+  const booking = kundaliOrder.booking;
+
+  if (!booking) {
+    throw new Error("Kundali booking not found");
+  }
+
+  const userId = kundaliOrder.userId;
+
+  if (!userId) {
+    throw new Error("User ID missing from Kundali payment order");
+  }
+
+  if (booking.userId !== userId) {
+    throw new Error("Kundali booking user mismatch");
+  }
+
+  if (booking.paymentStatus === "SUCCESS") {
+    throw new Error(
+      "Kundali booking is already paid. Payment requires reconciliation.",
+    );
+  }
+
+  // =====================================================
+  // 7. READ PAYMENT AMOUNTS FROM DATABASE
+  // =====================================================
+
+  const totalAmount = Number(kundaliOrder.totalAmount ?? 0);
+
+  const payableAmount = Number(kundaliOrder.payableAmount ?? 0);
+
+  const discount = Number(kundaliOrder.discount ?? 0);
+
+  const cashback = Number(kundaliOrder.cashback ?? 0);
+
+  const couponId = kundaliOrder.couponId ?? null;
+
+  const couponCode = kundaliOrder.coupon?.code ?? null;
+
+  const couponType = String(kundaliOrder.coupon?.type ?? "").toUpperCase();
+
+  // =====================================================
+  // 8. VALIDATE PAYMENT AMOUNTS
+  // =====================================================
+
+  const amounts = {
+    totalAmount,
+    payableAmount,
+    discount,
+    cashback,
+  };
+
+  for (const [key, value] of Object.entries(amounts)) {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`Invalid KUNDALI payment amount: ${key}=${value}`);
+    }
+  }
+
+  if (totalAmount <= 0 || payableAmount <= 0) {
+    throw new Error("Invalid KUNDALI payable amount");
+  }
+
+  if (discount > totalAmount || cashback > totalAmount) {
+    throw new Error("Invalid KUNDALI coupon benefit");
+  }
+
+  // =====================================================
+  // 9. VALIDATE ACTUAL CAPTURED AMOUNT
+  // =====================================================
+
+  if (data.amount == null) {
+    throw new Error("Missing captured payment amount");
+  }
+
+  const capturedAmount = Number(data.amount);
+
+  if (!Number.isFinite(capturedAmount) || capturedAmount <= 0) {
+    throw new Error("Invalid captured payment amount");
+  }
+
+  // RabbitMQ data.amount is expected in rupees.
+
+  const capturedAmountPaise = Math.round(capturedAmount * 100);
+
+  const expectedAmountPaise = Math.round(payableAmount * 100);
+
+  if (capturedAmountPaise !== expectedAmountPaise) {
+    throw new Error(
+      `KUNDALI payment amount mismatch. ` +
+        `Expected=${payableAmount}, ` +
+        `Received=${capturedAmount}`,
+    );
+  }
+
+  // =====================================================
+  // 10. VALIDATE PAYMENT CURRENCY
+  // =====================================================
+
+  const capturedCurrency = String(data.currency || "").toUpperCase();
+
+  const expectedCurrency = String(kundaliOrder.currency || "INR").toUpperCase();
+
+  if (capturedCurrency !== expectedCurrency) {
+    throw new Error(
+      `KUNDALI payment currency mismatch. ` +
+        `Expected=${expectedCurrency}, ` +
+        `Received=${capturedCurrency}`,
+    );
+  }
+
+  // =====================================================
+  // 11. DETERMINE COUPON BENEFITS
+  // =====================================================
+
+  if (couponId && !kundaliOrder.coupon) {
+    throw new Error("Applied Kundali coupon not found");
+  }
+
+  if (
+    (discount > 0 && couponType !== "DISCOUNT") ||
+    (cashback > 0 && couponType !== "CASHBACK")
+  ) {
+    throw new Error("Kundali coupon configuration requires reconciliation");
+  }
+
+  const cashbackAmount =
+    couponId && couponType === "CASHBACK" && cashback > 0 ? cashback : 0;
+
+  const discountAmount =
+    couponId && couponType === "DISCOUNT" && discount > 0 ? discount : 0;
+
+  console.log("KUNDALI PAYMENT DETAILS:", {
+    orderId,
+    paymentId: data.paymentId,
+    paymentOrderId: kundaliOrder.id,
+    bookingId: booking.id,
+    userId,
+    productName: booking.productName,
+    productCode: booking.productCode,
+    reportYear: booking.reportYear,
+    totalAmount,
+    payableAmount,
+    discountAmount,
+    cashbackAmount,
+    couponId,
+    couponCode,
+    couponType,
+  });
+
+  // =====================================================
+  // 12. CLAIM KUNDALI PAYMENT ORDER
+  // =====================================================
+
+  const paidAt = new Date();
+
+  const claimedOrder = await tx.kundaliPaymentOrder.updateMany({
+    where: {
+      id: kundaliOrder.id,
+
+      status: {
+        not: "PAID",
+      },
+    },
+
+    data: {
+      status: "PAID",
+
+      razorpayPaymentId: data.paymentId,
+
+      paidAt,
+
+      failureReason: null,
+    },
+  });
+
+  if (claimedOrder.count === 0) {
+    const currentOrder = await tx.kundaliPaymentOrder.findUnique({
+      where: {
+        id: kundaliOrder.id,
+      },
+    });
+
+    if (currentOrder?.razorpayPaymentId !== data.paymentId) {
+      throw new Error("Kundali order claimed by a different payment");
+    }
+
+    console.log("KUNDALI payment already claimed:", orderId);
+
+    return;
+  }
+
+  // =====================================================
+  // 13. UPDATE KUNDALI BOOKING PAYMENT STATUS
+  // =====================================================
+
+  const claimedBooking = await tx.kundaliBooking.updateMany({
+    where: {
+      id: booking.id,
+
+      userId,
+
+      paymentStatus: {
+        not: "SUCCESS",
+      },
+    },
+
+    data: {
+      paymentStatus: "SUCCESS",
+
+      paidAt,
+    },
+  });
+
+  if (claimedBooking.count === 0) {
+    throw new Error("Kundali booking already paid by another order");
+  }
+
+  console.log("KUNDALI BOOKING PAYMENT SUCCESS:", booking.id);
+
+  // =====================================================
+  // 14. REDEEM KUNDALI COUPON
+  // =====================================================
+
+  if (couponId) {
+    await redeemKundaliCoupon(tx, kundaliOrder);
+  }
+
+  // =====================================================
+  // 15. GET OR CREATE USER WALLET
+  // =====================================================
+  //
+  // Kundali report payment is paid through Razorpay.
+  //
+  // Do not deduct the report amount from the wallet.
+  //
+  // Create wallet only when cashback or discount
+  // transaction history is required.
+
+  if (cashbackAmount > 0 || discountAmount > 0) {
+    const wallet = await tx.userWallet.upsert({
+      where: {
+        userId,
+      },
+
+      update: {},
+
+      create: {
+        userId,
+
+        balanceCoins: 0,
+
+        lockedCoins: 0,
+      },
+    });
+
+    // ===================================================
+    // 16. CREDIT CASHBACK TO USER WALLET
+    // ===================================================
+
+    if (cashbackAmount > 0) {
+      const updatedWallet = await tx.userWallet.update({
+        where: {
+          id: wallet.id,
+        },
+
+        data: {
+          balanceCoins: {
+            increment: cashbackAmount,
+          },
+        },
+      });
+
+      await tx.walletTransaction.create({
+        data: {
+          userWalletId: wallet.id,
+
+          type: "CASHBACK",
+
+          coins: cashbackAmount,
+
+          amount: 0,
+
+          description: `Kundali report cashback (${couponCode}) - Order ${orderId}`,
+
+          updatedBalance: updatedWallet.balanceCoins,
+        },
+      });
+
+      console.log("KUNDALI CASHBACK CREDITED:", {
+        orderId,
+        userId,
+        couponCode,
+        cashbackAmount,
+        updatedBalance: updatedWallet.balanceCoins,
+      });
+    }
+
+    // ===================================================
+    // 17. RECORD DISCOUNT TRANSACTION
+    // ===================================================
+    //
+    // Discount is only recorded for history.
+    // It does not increase or decrease wallet balance.
+
+    if (discountAmount > 0) {
+      const currentWallet = await tx.userWallet.findUnique({
+        where: {
+          id: wallet.id,
+        },
+      });
+
+      if (!currentWallet) {
+        throw new Error("Kundali user wallet not found");
+      }
+
+      await tx.walletTransaction.create({
+        data: {
+          userWalletId: wallet.id,
+
+          type: "DISCOUNT",
+
+          coins: discountAmount,
+
+          amount: 0,
+
+          description: `Kundali report discount (${couponCode}) - Order ${orderId}`,
+
+          updatedBalance: currentWallet.balanceCoins,
+        },
+      });
+
+      console.log("KUNDALI DISCOUNT RECORDED:", {
+        orderId,
+        userId,
+        couponCode,
+        discountAmount,
+        walletBalance: currentWallet.balanceCoins,
+      });
+    }
+  }
+
+  // =====================================================
+  // 18. CALCULATE GST
+  // =====================================================
+
+  const customerState =
+    typeof data.state === "string" ? data.state.trim() : null;
+
+  const kundaliGst = calculateGST(payableAmount, customerState);
+
+  // Correct odd-paise GST split for CGST and SGST.
+
+  if (
+    customerState &&
+    customerState.toLowerCase() === COMPANY_STATE.trim().toLowerCase()
+  ) {
+    const taxPaise = Math.round(kundaliGst.totalTax * 100);
+
+    const cgstPaise = Math.floor(taxPaise / 2);
+
+    kundaliGst.cgst = cgstPaise / 100;
+
+    kundaliGst.sgst = (taxPaise - cgstPaise) / 100;
+  }
+
+  // =====================================================
+  // 19. CALCULATE PAYMENT GATEWAY CHARGES
+  // =====================================================
+
+  const kundaliPg = calculatePGCharges(payableAmount);
+
+  // =====================================================
+  // 20. GENERATE INVOICE NUMBER
+  // =====================================================
+
+  const kundaliInvoiceNo = `INV-${new Date().getFullYear()}-${data.paymentId}-K`;
+
+  // =====================================================
+  // 21. CREATE SERVICES BANK PAYMENT LOG
+  // =====================================================
+
+  await tx.servicesBankPaymentLog.upsert({
+    where: {
+      razorpayPaymentId: data.paymentId,
+    },
+
+    update: {},
+
+    create: {
+      userId,
+
+      serviceType: "KUNDALI",
+
+      serviceId: booking.kundaliProductId,
+
+      bookingId: booking.id,
+
+      amount: payableAmount,
+
+      provider: "RAZORPAY",
+
+      razorpayOrderId: orderId,
+
+      razorpayPaymentId: data.paymentId,
+
+      status: "SUCCESS",
+
+      invoiceNo: kundaliInvoiceNo,
+
+      // ===============================================
+      // GST DETAILS
+      // ===============================================
+
+      taxableAmount: kundaliGst.taxableAmount,
+
+      gstRate: kundaliGst.gstRate,
+
+      cgst: kundaliGst.cgst,
+
+      sgst: kundaliGst.sgst,
+
+      igst: kundaliGst.igst,
+
+      totalTax: kundaliGst.totalTax,
+
+      totalAmount: kundaliGst.totalAmount,
+
+      // ===============================================
+      // PAYMENT GATEWAY CHARGES
+      // ===============================================
+
+      pgChargeRate: kundaliPg.pgChargeRate,
+
+      pgCharge: kundaliPg.pgCharge,
+
+      pgIgst: kundaliPg.pgIgst,
+
+      pgTotal: kundaliPg.pgTotal,
+
+      receivableAmount: kundaliPg.receivableAmount,
+
+      // ===============================================
+      // CUSTOMER LOCATION
+      // ===============================================
+
+      country: data.country ?? null,
+
+      state: customerState,
+
+      city: data.city ?? null,
+
+      platform: data.platform ?? null,
+
+      // ===============================================
+      // COUPON DETAILS
+      // ===============================================
+
+      couponId,
+
+      discount: discountAmount,
+
+      cashback: cashbackAmount,
+    },
+  });
+
+  // =====================================================
+  // 22. PAYMENT SUCCESS LOG
+  // =====================================================
+
+  console.log("KUNDALI PAYMENT SUCCESS:", {
+    orderId,
+
+    paymentId: data.paymentId,
+
+    paymentOrderId: kundaliOrder.id,
+
+    bookingId: booking.id,
+
+    userId,
+
+    kundaliProductId: booking.kundaliProductId,
+
+    productName: booking.productName,
+
+    productCode: booking.productCode,
+
+    reportYear: booking.reportYear,
+
+    couponId,
+
+    couponCode,
+
+    couponType,
+
+    totalAmount,
+
+    discount: discountAmount,
+
+    cashback: cashbackAmount,
+
+    payableAmount,
+
+    taxableAmount: kundaliGst.taxableAmount,
+
+    totalTax: kundaliGst.totalTax,
+
+    pgTotal: kundaliPg.pgTotal,
+
+    receivableAmount: kundaliPg.receivableAmount,
+
+    invoiceNo: kundaliInvoiceNo,
+
+    paymentStatus: "SUCCESS",
+
+    reportStatus: booking.reportStatus,
+  });
+
+  return;
 }
 
 /**
@@ -1193,7 +1913,7 @@ async function startConsumer() {
                  * idempotent if the same payment is redelivered.
                  */
 
-                                /**
+                /**
                  * =================================================
                  * RESOLVE SERVICE ID
                  * =================================================
@@ -1594,7 +2314,7 @@ async function startConsumer() {
                  * actually applied.
                  */
 
-                                /**
+                /**
                  * =================================================
                  * RESOLVE PUJA SERVICE ID
                  * =================================================
@@ -1623,10 +2343,7 @@ async function startConsumer() {
                  * =================================================
                  */
 
-                const pujaGst = calculateGST(
-                  payableAmount,
-                  data.state ?? null,
-                );
+                const pujaGst = calculateGST(payableAmount, data.state ?? null);
 
                 const pujaPg = calculatePGCharges(payableAmount);
 
@@ -1683,6 +2400,19 @@ async function startConsumer() {
                 });
 
                 // Prevent this PUJA payment from falling through to recharge logic.
+                return;
+              }
+
+              // =======================================================
+              // KUNDALI REPORT PAYMENT
+              // =======================================================
+
+              if (data.serviceType === "KUNDALI") {
+                await processKundaliPayment(tx, data);
+
+                // Prevent KUNDALI payment from falling through
+                // to wallet recharge logic.
+
                 return;
               }
 
@@ -2057,7 +2787,7 @@ async function startConsumer() {
 
                       amount: 0,
 
-                      description: `Discount Applied (${data.couponCode })`,
+                      description: `Discount Applied (${data.couponCode})`,
                     },
                   });
 
