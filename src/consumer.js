@@ -763,17 +763,17 @@ async function processKundaliPayment(tx, data) {
   // 10. VALIDATE PAYMENT CURRENCY
   // =====================================================
 
-  const capturedCurrency = String(data.currency || "").toUpperCase();
+  // const capturedCurrency = String(data.currency || "").toUpperCase();
 
-  const expectedCurrency = String(kundaliOrder.currency || "INR").toUpperCase();
+  // const expectedCurrency = String(kundaliOrder.currency || "INR").toUpperCase();
 
-  if (capturedCurrency !== expectedCurrency) {
-    throw new Error(
-      `KUNDALI payment currency mismatch. ` +
-        `Expected=${expectedCurrency}, ` +
-        `Received=${capturedCurrency}`,
-    );
-  }
+  // if (capturedCurrency !== expectedCurrency) {
+  //   throw new Error(
+  //     `KUNDALI payment currency mismatch. ` +
+  //       `Expected=${expectedCurrency}, ` +
+  //       `Received=${capturedCurrency}`,
+  //   );
+  // }
 
   // =====================================================
   // 11. DETERMINE COUPON BENEFITS
