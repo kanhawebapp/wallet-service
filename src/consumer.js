@@ -814,6 +814,52 @@ async function processKundaliPayment(tx, data) {
     couponType,
   });
 
+  //----------------------
+  // =====================================================
+// 12. EXTRACT CUSTOMER LOCATION FROM RAZORPAY NOTES
+// =====================================================
+
+const notes = data.notes || {};
+
+const normalizeValue = (value) => {
+  return typeof value === "string" && value.trim()
+    ? value.trim()
+    : null;
+};
+
+const country =
+  normalizeValue(notes.country) ??
+  normalizeValue(data.country) ??
+  kundaliOrder.country ??
+  null;
+
+const state =
+  normalizeValue(notes.state) ??
+  normalizeValue(data.state) ??
+  kundaliOrder.state ??
+  null;
+
+const city =
+  normalizeValue(notes.city) ??
+  normalizeValue(data.city) ??
+  kundaliOrder.city ??
+  null;
+
+const platform =
+  (
+    normalizeValue(notes.platform) ??
+    normalizeValue(data.platform) ??
+    normalizeValue(kundaliOrder.platform)
+  )?.toUpperCase() ?? null;
+
+console.log("KUNDALI CUSTOMER LOCATION:", {
+  orderId,
+  country,
+  state,
+  city,
+  platform,
+});
+
   // =====================================================
   // 12. CLAIM KUNDALI PAYMENT ORDER
   // =====================================================
@@ -833,6 +879,10 @@ async function processKundaliPayment(tx, data) {
       status: "PAID",
 
       razorpayPaymentId: data.paymentId,
+      country,
+      state,
+      city,
+      platform,
 
       paidAt,
 
@@ -1007,28 +1057,34 @@ async function processKundaliPayment(tx, data) {
   }
 
   // =====================================================
-  // 18. CALCULATE GST
-  // =====================================================
+// 18. CALCULATE GST
+// =====================================================
 
-  const customerState =
-    typeof data.state === "string" ? data.state.trim() : null;
+const customerState = state;
 
-  const kundaliGst = calculateGST(payableAmount, customerState);
+const kundaliGst = calculateGST(
+  payableAmount,
+  customerState,
+);
 
-  // Correct odd-paise GST split for CGST and SGST.
+// Correct odd-paise GST split for CGST and SGST.
 
-  if (
-    customerState &&
-    customerState.toLowerCase() === COMPANY_STATE.trim().toLowerCase()
-  ) {
-    const taxPaise = Math.round(kundaliGst.totalTax * 100);
+if (
+  customerState &&
+  customerState.toLowerCase() ===
+    COMPANY_STATE.trim().toLowerCase()
+) {
+  const taxPaise = Math.round(
+    kundaliGst.totalTax * 100,
+  );
 
-    const cgstPaise = Math.floor(taxPaise / 2);
+  const cgstPaise = Math.floor(taxPaise / 2);
 
-    kundaliGst.cgst = cgstPaise / 100;
+  kundaliGst.cgst = cgstPaise / 100;
 
-    kundaliGst.sgst = (taxPaise - cgstPaise) / 100;
-  }
+  kundaliGst.sgst =
+    (taxPaise - cgstPaise) / 100;
+}
 
   // =====================================================
   // 19. CALCULATE PAYMENT GATEWAY CHARGES
@@ -1043,92 +1099,92 @@ async function processKundaliPayment(tx, data) {
   const kundaliInvoiceNo = `INV-${new Date().getFullYear()}-${data.paymentId}-K`;
 
   // =====================================================
-  // 21. CREATE SERVICES BANK PAYMENT LOG
-  // =====================================================
+// 21. CREATE SERVICES BANK PAYMENT LOG
+// =====================================================
 
-  await tx.servicesBankPaymentLog.upsert({
-    where: {
-      razorpayPaymentId: data.paymentId,
-    },
+await tx.servicesBankPaymentLog.upsert({
+  where: {
+    razorpayPaymentId: data.paymentId,
+  },
 
-    update: {},
+  update: {},
 
-    create: {
-      userId,
+  create: {
+    userId,
 
-      serviceType: "KUNDALI",
+    serviceType: "KUNDALI",
 
-      serviceId: booking.kundaliProductId,
+    serviceId: booking.kundaliProductId,
 
-      bookingId: booking.id,
+    bookingId: booking.id,
 
-      amount: payableAmount,
+    amount: payableAmount,
 
-      provider: "RAZORPAY",
+    provider: "RAZORPAY",
 
-      razorpayOrderId: orderId,
+    razorpayOrderId: orderId,
 
-      razorpayPaymentId: data.paymentId,
+    razorpayPaymentId: data.paymentId,
 
-      status: "SUCCESS",
+    status: "SUCCESS",
 
-      invoiceNo: kundaliInvoiceNo,
+    invoiceNo: kundaliInvoiceNo,
 
-      // ===============================================
-      // GST DETAILS
-      // ===============================================
+    // =================================================
+    // GST DETAILS
+    // =================================================
 
-      taxableAmount: kundaliGst.taxableAmount,
+    taxableAmount: kundaliGst.taxableAmount,
 
-      gstRate: kundaliGst.gstRate,
+    gstRate: kundaliGst.gstRate,
 
-      cgst: kundaliGst.cgst,
+    cgst: kundaliGst.cgst,
 
-      sgst: kundaliGst.sgst,
+    sgst: kundaliGst.sgst,
 
-      igst: kundaliGst.igst,
+    igst: kundaliGst.igst,
 
-      totalTax: kundaliGst.totalTax,
+    totalTax: kundaliGst.totalTax,
 
-      totalAmount: kundaliGst.totalAmount,
+    totalAmount: kundaliGst.totalAmount,
 
-      // ===============================================
-      // PAYMENT GATEWAY CHARGES
-      // ===============================================
+    // =================================================
+    // PAYMENT GATEWAY CHARGES
+    // =================================================
 
-      pgChargeRate: kundaliPg.pgChargeRate,
+    pgChargeRate: kundaliPg.pgChargeRate,
 
-      pgCharge: kundaliPg.pgCharge,
+    pgCharge: kundaliPg.pgCharge,
 
-      pgIgst: kundaliPg.pgIgst,
+    pgIgst: kundaliPg.pgIgst,
 
-      pgTotal: kundaliPg.pgTotal,
+    pgTotal: kundaliPg.pgTotal,
 
-      receivableAmount: kundaliPg.receivableAmount,
+    receivableAmount: kundaliPg.receivableAmount,
 
-      // ===============================================
-      // CUSTOMER LOCATION
-      // ===============================================
+    // =================================================
+    // CUSTOMER LOCATION FROM NOTES
+    // =================================================
 
-      country: data.country ?? null,
+    country,
 
-      state: customerState,
+    state,
 
-      city: data.city ?? null,
+    city,
 
-      platform: data.platform ?? null,
+    platform,
 
-      // ===============================================
-      // COUPON DETAILS
-      // ===============================================
+    // =================================================
+    // COUPON DETAILS
+    // =================================================
 
-      couponId,
+    couponId,
 
-      discount: discountAmount,
+    discount: discountAmount,
 
-      cashback: cashbackAmount,
-    },
-  });
+    cashback: cashbackAmount,
+  },
+});
 
   // =====================================================
   // 22. PAYMENT SUCCESS LOG
